@@ -3374,3 +3374,92 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[cfg(feature = "__ditto_packet_trace")]
+#[test]
+fn packet_observer_keeps_late_ack_of_declared_lost_packet() {
+    #[derive(Debug, Default)]
+    struct Observer {
+        sent: Mutex<Vec<(u64, Vec<u8>)>>,
+        acked: Mutex<Vec<(u64, u64)>>,
+        lost: Mutex<Vec<(u64, u8)>>,
+    }
+    impl crate::packet_trace::Observer for Observer {
+        fn sent(&self, space: u8, pn: u64, bytes: &[u8], _: bool) {
+            if space == 2 {
+                self.sent.lock().unwrap().push((pn, bytes.to_vec()));
+            }
+        }
+        fn ack_range(&self, space: u8, first: u64, last: u64, _: u64) {
+            if space == 2 {
+                self.acked.lock().unwrap().push((first, last));
+            }
+        }
+        fn lost(&self, space: u8, pn: u64, _: u16, flags: u8, _: u64, _: u64) {
+            if space == 2 {
+                self.lost.lock().unwrap().push((pn, flags));
+            }
+        }
+        fn congestion(&self, _: u8, _: u64, _: usize, _: u64, _: u64, _: bool) {}
+        fn mtu_recovery(&self, _: u8, _: u16, _: u16) {}
+    }
+    fn ack(pn: u64) -> frame::Ack {
+        let mut ranges = range_set::ArrayRangeSet::new();
+        ranges.insert(pn..pn + 1);
+        let mut bytes = Vec::new();
+        frame::Ack::encode(0, &ranges, None, &mut bytes);
+        match frame::Iter::new(Bytes::from(bytes))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+        {
+            Frame::Ack(ack) => ack,
+            _ => unreachable!(),
+        }
+    }
+    let mut pair = Pair::default();
+    let (client, _) = pair.connect();
+    let observer = Arc::new(Observer::default());
+    pair.client_conn_mut(client)
+        .set_packet_observer(observer.clone());
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    for _ in 0..5 {
+        pair.client_send(client, stream).write(&[42; 1000]).unwrap();
+        pair.client.drive(pair.time, pair.server.addr);
+    }
+    let sent = observer.sent.lock().unwrap();
+    assert!(sent.len() >= 5);
+    // The callback observes protected bytes as emitted in the datagram.
+    assert_eq!(
+        sent[0].1.as_slice(),
+        pair.client.outbound.front().unwrap().1.as_ref()
+    );
+    let first = sent[0].0;
+    let last = sent.last().unwrap().0;
+    drop(sent);
+    let now = pair.time;
+    pair.client_conn_mut(client)
+        .packet_trace_test_ack(now, packet::SpaceId::Data, ack(last))
+        .unwrap();
+    assert!(
+        observer
+            .lost
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(pn, flags)| pn == first && flags & 1 != 0 && flags & 2 == 0)
+    );
+    pair.client_conn_mut(client)
+        .packet_trace_test_ack(now, packet::SpaceId::Data, ack(first))
+        .unwrap();
+    assert!(observer.acked.lock().unwrap().contains(&(first, first)));
+    // An unsent ACK is rejected before any observer range is emitted.
+    let count = observer.acked.lock().unwrap().len();
+    assert!(
+        pair.client_conn_mut(client)
+            .packet_trace_test_ack(now, packet::SpaceId::Data, ack(last + 1000))
+            .is_err()
+    );
+    assert_eq!(observer.acked.lock().unwrap().len(), count);
+}
