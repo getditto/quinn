@@ -1,5 +1,4 @@
 use std::{
-    cmp,
     collections::{BTreeMap, VecDeque},
     mem,
     ops::{Bound, Index, IndexMut},
@@ -428,36 +427,30 @@ impl ThinRetransmits {
     }
 }
 
-/// RFC4303-style sliding window packet number deduplicator.
+/// Sliding packet-number history for authenticated packets.
 ///
-/// A contiguous bitfield, where each bit corresponds to a packet number and the rightmost bit is
-/// always set. A set bit represents a packet that has been successfully authenticated. Bits left of
-/// the window are assumed to be set.
-///
-/// ```text
-/// ...xxxxxxxxx 1 0
-///     ^        ^ ^
-/// window highest next
-/// ```
+/// A set bit records a received packet. Older numbers outside the history are
+/// conservatively treated as duplicates. The extra word keeps the oldest partial
+/// word alive until every packet in it is outside the accepted window.
 pub(super) struct Dedup {
-    window: Window,
+    window: [u64; WINDOW_WORDS],
     /// Lowest packet number higher than all yet authenticated.
     next: u64,
 }
 
-/// Inner bitfield type.
-///
-/// Because QUIC never reuses packet numbers, this only needs to be large enough to deal with
-/// packets that are reordered but still delivered in a timely manner.
-type Window = u128;
-
-/// Number of packets tracked by `Dedup`.
-const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
+/// Number of packet numbers retained, including the highest authenticated number.
+/// This covers deep reordering on wireless paths without unbounded per-peer state.
+const WINDOW_SIZE: u64 = 4096;
+const WORD_BITS: u64 = u64::BITS as u64;
+const WINDOW_WORDS: usize = (WINDOW_SIZE / WORD_BITS) as usize + 1;
 
 impl Dedup {
     /// Construct an empty window positioned at the start.
     pub(super) fn new() -> Self {
-        Self { window: 0, next: 0 }
+        Self {
+            window: [0; WINDOW_WORDS],
+            next: 0,
+        }
     }
 
     /// Highest packet number authenticated.
@@ -469,87 +462,52 @@ impl Dedup {
     ///
     /// Returns whether the packet might be a duplicate.
     pub(super) fn insert(&mut self, packet: u64) -> bool {
-        if let Some(diff) = packet.checked_sub(self.next) {
-            // Right of window
-            self.window = ((self.window << 1) | 1)
-                .checked_shl(cmp::min(diff, u64::from(u32::MAX)) as u32)
-                .unwrap_or(0);
-            self.next = packet + 1;
-            false
-        } else if self.highest() - packet < WINDOW_SIZE {
-            // Within window
-            if let Some(bit) = (self.highest() - packet).checked_sub(1) {
-                // < highest
-                let mask = 1 << bit;
-                let duplicate = self.window & mask != 0;
-                self.window |= mask;
-                duplicate
+        if packet >= self.next {
+            let old_word = self.next.saturating_sub(1) / WORD_BITS;
+            let new_word = packet / WORD_BITS;
+            if new_word - old_word >= WINDOW_WORDS as u64 {
+                self.window.fill(0);
             } else {
-                // == highest
-                true
+                for word in old_word + 1..=new_word {
+                    self.window[(word % WINDOW_WORDS as u64) as usize] = 0;
+                }
             }
-        } else {
-            // Left of window
-            true
+            self.next = packet + 1;
+        } else if self.highest() - packet >= WINDOW_SIZE {
+            return true;
         }
+
+        let word = &mut self.window[((packet / WORD_BITS) % WINDOW_WORDS as u64) as usize];
+        let mask = 1_u64 << (packet % WORD_BITS);
+        let duplicate = *word & mask != 0;
+        *word |= mask;
+        duplicate
     }
 
-    /// Returns the packet number of the smallest packet missing between the provided interval
-    ///
-    /// If there are no missing packets, returns `None`
+    /// Returns the smallest missing packet strictly between two received packets.
+    /// Numbers outside the retained history are conservatively considered received.
     fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
         debug_assert!(lower_bound <= upper_bound);
         debug_assert!(upper_bound <= self.highest());
-        const BITFIELD_SIZE: u64 = (mem::size_of::<Window>() * 8) as u64;
 
-        // Since we already know the packets at the boundaries have been received, we only need to
-        // check those in between them (this removes the necessity of extra logic to deal with the
-        // highest packet, which is stored outside the bitfield)
-        let lower_bound = lower_bound + 1;
-        let upper_bound = upper_bound.saturating_sub(1);
-
-        // Note: the offsets are counted from the right
-        // The highest packet is not included in the bitfield, so we subtract 1 to account for that
-        let start_offset = (self.highest() - upper_bound).max(1) - 1;
-        if start_offset >= BITFIELD_SIZE {
-            // The start offset is outside of the window. All packets outside of the window are
-            // considered to be received.
-            return None;
+        let mut packet = lower_bound
+            .saturating_add(1)
+            .max(self.next.saturating_sub(WINDOW_SIZE));
+        while packet < upper_bound {
+            let word_number = packet / WORD_BITS;
+            let last = (packet | (WORD_BITS - 1)).min(upper_bound - 1);
+            let mask = (u64::MAX << (packet % WORD_BITS))
+                & (u64::MAX >> (WORD_BITS - 1 - last % WORD_BITS));
+            let missing = !self.window[(word_number % WINDOW_WORDS as u64) as usize] & mask;
+            if missing != 0 {
+                return Some(word_number * WORD_BITS + missing.trailing_zeros() as u64);
+            }
+            packet = last + 1;
         }
-
-        let end_offset_exclusive = self.highest().saturating_sub(lower_bound);
-
-        // The range is clamped at the edge of the window, because any earlier packets are
-        // considered to be received
-        let range_len = end_offset_exclusive
-            .saturating_sub(start_offset)
-            .min(BITFIELD_SIZE);
-        if range_len == 0 {
-            return None;
-        }
-
-        // Ensure the shift is within bounds (we already know start_offset < BITFIELD_SIZE,
-        // because of the early return)
-        let mask = if range_len == BITFIELD_SIZE {
-            u128::MAX
-        } else {
-            ((1u128 << range_len) - 1) << start_offset
-        };
-        let gaps = !self.window & mask;
-
-        let smallest_missing_offset = 128 - gaps.leading_zeros() as u64;
-        let smallest_missing_packet = self.highest() - smallest_missing_offset;
-
-        if smallest_missing_packet <= upper_bound {
-            Some(smallest_missing_packet)
-        } else {
-            None
-        }
+        None
     }
 
-    /// Returns true if there are any missing packets between the provided interval
-    ///
-    /// The provided packet numbers must have been received before calling this function
+    /// Returns true if there are missing packets strictly between the given received packets.
     fn missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> bool {
         self.smallest_missing_in_interval(lower_bound, upper_bound)
             .is_some()
@@ -894,37 +852,166 @@ const MAX_ACK_BLOCKS: usize = 64;
 mod test {
     use super::*;
 
+    // Packet-number arrival runs from complete four-receiver attachment captures.
+    // Runs contain no packet bytes or peer identifiers.
+    fn recorded_arrivals_accept_originals(runs: &[(u64, u64)]) {
+        let mut dedup = Dedup::new();
+        let mut rejected = Vec::new();
+        for &(first, last) in runs {
+            for pn in first..=last {
+                if dedup.insert(pn) {
+                    rejected.push(pn);
+                } else {
+                    assert!(
+                        dedup.insert(pn),
+                        "a repeated authenticated packet is a duplicate"
+                    );
+                }
+            }
+        }
+        assert!(
+            rejected.is_empty(),
+            "discarded {} first arrivals: {rejected:?}",
+            rejected.len()
+        );
+    }
+
+    #[test]
+    fn recorded_reordering_342_packets() {
+        recorded_arrivals_accept_originals(&[
+            (66, 86),
+            (88, 222),
+            (224, 402),
+            (404, 626),
+            (654, 734),
+            (736, 793),
+            (798, 1398),
+            (1443, 1680),
+            (1687, 1730),
+            (1786, 1945),
+            (1947, 2629),
+            (2658, 2897),
+            (2630, 2637),
+            (2898, 2980),
+            (2638, 2657),
+            (2981, 3948),
+            (3950, 7421),
+            (7423, 7825),
+        ]);
+    }
+
+    #[test]
+    fn recorded_reordering_918_packets() {
+        recorded_arrivals_accept_originals(&[
+            (73, 117),
+            (119, 150),
+            (152, 421),
+            (423, 774),
+            (776, 1279),
+            (1281, 2703),
+            (2705, 5977),
+            (6247, 6325),
+            (5978, 6134),
+            (6136, 6231),
+            (6326, 7150),
+            (6232, 6246),
+            (7151, 8035),
+        ]);
+    }
+
+    #[test]
+    fn dedup_retains_seen_packets_at_partial_word_rollover() {
+        for offset in 0..WORD_BITS {
+            let mut dedup = Dedup::new();
+            assert!(!dedup.insert(offset + 1));
+            assert!(!dedup.insert(offset + WINDOW_SIZE));
+            assert!(
+                dedup.insert(offset + 1),
+                "live oldest word must retain replay bits"
+            );
+            assert!(
+                dedup.insert(offset),
+                "outside-window first arrivals remain rejected"
+            );
+            assert!(!dedup.insert(offset + 2));
+            assert!(dedup.insert(offset + 2));
+        }
+    }
+
+    #[test]
+    fn dedup_large_jump_and_packet_number_limit() {
+        let mut dedup = Dedup::new();
+        assert!(!dedup.insert(1));
+        let last = VarInt::MAX.into_inner();
+        assert!(!dedup.insert(last));
+        assert!(dedup.insert(last));
+        assert!(!dedup.insert(last - WINDOW_SIZE + 1));
+        assert!(dedup.insert(last - WINDOW_SIZE + 1));
+        assert!(dedup.insert(last - WINDOW_SIZE));
+        assert!(dedup.insert(1));
+    }
+
+    #[test]
+    fn dedup_matches_bounded_set_reference() {
+        use rand::SeedableRng;
+        use std::collections::HashSet;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2833);
+        let mut dedup = Dedup::new();
+        let mut seen = HashSet::new();
+        let mut accepted = vec![0];
+        let mut highest = 0_u64;
+        assert!(!dedup.insert(0));
+        seen.insert(0);
+        for iteration in 0..30_000 {
+            let distance = rng.random_range(0..=2 * WINDOW_SIZE);
+            let pn = if rng.random_ratio(1, 4) {
+                highest + distance + 1
+            } else {
+                highest.saturating_sub(distance)
+            };
+            let duplicate = highest.saturating_sub(pn) >= WINDOW_SIZE || seen.contains(&pn);
+            assert_eq!(
+                dedup.insert(pn),
+                duplicate,
+                "iteration {iteration}, PN {pn}"
+            );
+            if !duplicate {
+                seen.insert(pn);
+                accepted.push(pn);
+            }
+            highest = highest.max(pn);
+            if iteration % 128 == 0 {
+                let lower = accepted[rng.random_range(0..accepted.len())];
+                let first = (lower + 1).max((highest + 1).saturating_sub(WINDOW_SIZE));
+                let expected = (first..highest).find(|pn| !seen.contains(pn));
+                assert_eq!(dedup.smallest_missing_in_interval(lower, highest), expected);
+            }
+        }
+    }
+
     #[test]
     fn sanity() {
         let mut dedup = Dedup::new();
         assert!(!dedup.insert(0));
         assert_eq!(dedup.next, 1);
-        assert_eq!(dedup.window, 0b1);
         assert!(dedup.insert(0));
         assert_eq!(dedup.next, 1);
-        assert_eq!(dedup.window, 0b1);
         assert!(!dedup.insert(1));
         assert_eq!(dedup.next, 2);
-        assert_eq!(dedup.window, 0b11);
         assert!(!dedup.insert(2));
         assert_eq!(dedup.next, 3);
-        assert_eq!(dedup.window, 0b111);
         assert!(!dedup.insert(4));
         assert_eq!(dedup.next, 5);
-        assert_eq!(dedup.window, 0b11110);
         assert!(!dedup.insert(7));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_0100);
         assert!(dedup.insert(4));
         assert!(!dedup.insert(3));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1100);
         assert!(!dedup.insert(6));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1101);
         assert!(!dedup.insert(5));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1111);
     }
 
     #[test]
@@ -932,7 +1019,7 @@ mod test {
         let mut dedup = Dedup::new();
         for i in 0..(2 * WINDOW_SIZE) {
             assert!(!dedup.insert(i));
-            for j in 0..=i {
+            for j in [0, i.saturating_sub(WINDOW_SIZE - 1), i] {
                 assert!(dedup.insert(j));
             }
         }
@@ -944,10 +1031,8 @@ mod test {
         dedup.insert(2 * WINDOW_SIZE);
         assert!(dedup.insert(WINDOW_SIZE));
         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
-        assert_eq!(dedup.window, 0);
         assert!(!dedup.insert(WINDOW_SIZE + 1));
         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
-        assert_eq!(dedup.window, 1 << (WINDOW_SIZE - 2));
     }
 
     #[test]
@@ -975,16 +1060,17 @@ mod test {
     fn dedup_outside_of_window_has_missing() {
         let mut dedup = Dedup::new();
 
-        for i in 0..140 {
+        let end = WINDOW_SIZE + 11;
+        for i in 0..end {
             dedup.insert(i);
         }
 
-        // 0 and 4 are outside of the window
+        // 0 and 4 are outside of the window.
         assert!(!dedup.missing_in_interval(0, 4));
-        dedup.insert(160);
+        dedup.insert(end + 20);
         assert!(!dedup.missing_in_interval(0, 4));
-        assert!(!dedup.missing_in_interval(0, 140));
-        assert!(dedup.missing_in_interval(0, 160));
+        assert!(!dedup.missing_in_interval(0, end));
+        assert!(dedup.missing_in_interval(0, end + 20));
     }
 
     #[test]
@@ -1007,11 +1093,14 @@ mod test {
 
         dedup.insert(170);
         dedup.insert(172);
-        dedup.insert(300);
+        dedup.insert(171 + WINDOW_SIZE);
         assert_eq!(dedup.smallest_missing_in_interval(170, 172), None);
 
-        dedup.insert(500);
-        assert_eq!(dedup.smallest_missing_in_interval(0, 500), Some(372));
+        dedup.insert(371 + WINDOW_SIZE);
+        assert_eq!(
+            dedup.smallest_missing_in_interval(0, 371 + WINDOW_SIZE),
+            Some(372)
+        );
         assert_eq!(dedup.smallest_missing_in_interval(0, 373), Some(372));
         assert_eq!(dedup.smallest_missing_in_interval(0, 372), None);
     }
