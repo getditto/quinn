@@ -588,6 +588,23 @@ impl PendingAcks {
         }
     }
 
+    #[cfg(feature = "__ditto_packet_trace")]
+    pub(super) fn ack_trace_state(&self, now: Instant) -> crate::packet_trace::AckState {
+        crate::packet_trace::AckState {
+            ack_eliciting_count: self.ack_eliciting_since_last_ack_sent,
+            ack_eliciting_threshold: self.ack_eliciting_threshold,
+            immediate_required: self.immediate_ack_required,
+            ack_delay_ns: self
+                .ack_delay(now)
+                .as_nanos()
+                .try_into()
+                .unwrap_or(u64::MAX),
+            timer_wait_ns: self
+                .earliest_ack_eliciting_since_last_ack_sent
+                .map(|first| (now - first).as_nanos().try_into().unwrap_or(u64::MAX)),
+        }
+    }
+
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
         self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
         self.reordering_threshold = frame.reordering_threshold.into_inner();

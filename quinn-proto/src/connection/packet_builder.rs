@@ -277,6 +277,15 @@ impl PacketBuilder {
             conn.orig_rem_cid,
         );
 
+        #[cfg(feature = "__ditto_packet_trace")]
+        if let Some(observer) = &conn.packet_observer {
+            observer.sent(
+                self.space as u8,
+                self.exact_number,
+                &buffer[encode_start..],
+                self.ack_eliciting,
+            );
+        }
         (len, pad)
     }
 }

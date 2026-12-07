@@ -3381,3 +3381,214 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[cfg(feature = "__ditto_packet_trace")]
+#[test]
+fn packet_observer_keeps_late_ack_of_declared_lost_packet() {
+    #[derive(Debug, Default)]
+    struct Observer {
+        sent: Mutex<Vec<(u64, Vec<u8>)>>,
+        acked: Mutex<Vec<(u64, u64)>>,
+        lost: Mutex<Vec<(u64, u8)>>,
+    }
+    impl crate::packet_trace::Observer for Observer {
+        fn sent(&self, space: u8, pn: u64, bytes: &[u8], _: bool) {
+            if space == 2 {
+                self.sent.lock().unwrap().push((pn, bytes.to_vec()));
+            }
+        }
+        fn ack_range(&self, space: u8, first: u64, last: u64, _: u64) {
+            if space == 2 {
+                self.acked.lock().unwrap().push((first, last));
+            }
+        }
+        fn lost(&self, space: u8, pn: u64, _: u16, flags: u8, _: u64, _: u64) {
+            if space == 2 {
+                self.lost.lock().unwrap().push((pn, flags));
+            }
+        }
+        fn congestion(&self, _: u8, _: u64, _: usize, _: u64, _: u64, _: bool) {}
+        fn mtu_recovery(&self, _: u8, _: u16, _: u16) {}
+    }
+    fn ack(pn: u64) -> frame::Ack {
+        let mut ranges = range_set::ArrayRangeSet::new();
+        ranges.insert(pn..pn + 1);
+        let mut bytes = Vec::new();
+        frame::Ack::encode(0, &ranges, None, &mut bytes);
+        match frame::Iter::new(Bytes::from(bytes))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+        {
+            Frame::Ack(ack) => ack,
+            _ => unreachable!(),
+        }
+    }
+    let mut pair = Pair::default();
+    let (client, _) = pair.connect();
+    let observer = Arc::new(Observer::default());
+    pair.client_conn_mut(client)
+        .set_packet_observer(observer.clone());
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    for _ in 0..5 {
+        pair.client_send(client, stream).write(&[42; 1000]).unwrap();
+        pair.client.drive(pair.time, pair.server.addr);
+    }
+    let sent = observer.sent.lock().unwrap();
+    assert!(sent.len() >= 5);
+    // The callback observes protected bytes as emitted in the datagram.
+    assert_eq!(
+        sent[0].1.as_slice(),
+        pair.client.outbound.front().unwrap().1.as_ref()
+    );
+    let first = sent[0].0;
+    let last = sent.last().unwrap().0;
+    drop(sent);
+    let now = pair.time;
+    pair.client_conn_mut(client)
+        .packet_trace_test_ack(now, packet::SpaceId::Data, ack(last))
+        .unwrap();
+    assert!(
+        observer
+            .lost
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(pn, flags)| pn == first && flags & 1 != 0 && flags & 2 == 0)
+    );
+    pair.client_conn_mut(client)
+        .packet_trace_test_ack(now, packet::SpaceId::Data, ack(first))
+        .unwrap();
+    assert!(observer.acked.lock().unwrap().contains(&(first, first)));
+    // An unsent ACK is rejected before any observer range is emitted.
+    let count = observer.acked.lock().unwrap().len();
+    assert!(
+        pair.client_conn_mut(client)
+            .packet_trace_test_ack(now, packet::SpaceId::Data, ack(last + 1000))
+            .is_err()
+    );
+    assert_eq!(observer.acked.lock().unwrap().len(), count);
+}
+
+#[cfg(feature = "__ditto_packet_trace")]
+mod ack_feedback_observer_tests {
+    use super::*;
+    use crate::packet_trace::AckState;
+
+    #[derive(Debug, Default)]
+    struct Observer {
+        generated: Mutex<Vec<(u8, u64, AckState)>>,
+        ranges: Mutex<Vec<(u8, u64, u64, u64)>>,
+        expired: Mutex<Vec<AckState>>,
+        sent: Mutex<Vec<(u8, u64)>>,
+    }
+    impl crate::packet_trace::Observer for Observer {
+        fn ack_generated(&self, space: u8, pn: u64, state: AckState) {
+            self.generated.lock().unwrap().push((space, pn, state));
+        }
+        fn ack_generated_range(&self, space: u8, pn: u64, first: u64, last: u64) {
+            self.ranges.lock().unwrap().push((space, pn, first, last));
+        }
+        fn ack_timer_expired(&self, space: u8, state: AckState) {
+            assert_eq!(space, 2);
+            self.expired.lock().unwrap().push(state);
+        }
+        fn sent(&self, space: u8, pn: u64, _: &[u8], _: bool) {
+            self.sent.lock().unwrap().push((space, pn));
+        }
+        fn ack_range(&self, _: u8, _: u64, _: u64, _: u64) {}
+        fn lost(&self, _: u8, _: u64, _: u16, _: u8, _: u64, _: u64) {}
+        fn congestion(&self, _: u8, _: u64, _: usize, _: u64, _: u64, _: bool) {}
+        fn mtu_recovery(&self, _: u8, _: u16, _: u16) {}
+    }
+    fn setup() -> (Pair, ConnectionHandle, ConnectionHandle, Arc<Observer>) {
+        let mut config = client_config_with_deterministic_pns();
+        let mut ack = AckFrequencyConfig::default();
+        ack.ack_eliciting_threshold(7u32.into())
+            .max_ack_delay(Some(Duration::from_millis(30)));
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .ack_frequency_config(Some(ack))
+            .mtu_discovery_config(None);
+        let mut pair = Pair::default_with_deterministic_pns();
+        pair.latency = Duration::from_millis(10);
+        let (client, server) = pair.connect_with(config);
+        pair.drive();
+        let observer = Arc::new(Observer::default());
+        pair.server_conn_mut(server)
+            .set_packet_observer(observer.clone());
+        (pair, client, server, observer)
+    }
+    fn generated(observer: &Observer, expected_count: u64) -> AckState {
+        let rows = observer.generated.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let (space, pn, state) = rows[0];
+        assert_eq!(space, 2);
+        assert_eq!(state.ack_eliciting_threshold, 7);
+        assert_eq!(state.ack_eliciting_count, expected_count);
+        assert!(state.immediate_required);
+        assert!(observer.sent.lock().unwrap().contains(&(space, pn)));
+        let ranges = observer.ranges.lock().unwrap();
+        assert!(!ranges.is_empty());
+        assert!(
+            ranges
+                .iter()
+                .all(|&(s, p, first, last)| s == space && p == pn && first <= last)
+        );
+        state
+    }
+    #[test]
+    fn ack_feedback_observer_timer_below_threshold() {
+        let _guard = subscribe();
+        let (mut pair, client, server, observer) = setup();
+        let max_delay = Duration::from_millis(30);
+        pair.client_conn_mut(client).ping();
+        pair.drive_client();
+        pair.time += pair.latency;
+        pair.drive_server();
+        assert!(observer.generated.lock().unwrap().is_empty());
+        assert!(observer.expired.lock().unwrap().is_empty());
+        pair.time += max_delay;
+        let before = pair.server_conn_mut(server).stats().frame_tx.acks;
+        pair.drive_server();
+        let state = generated(&observer, 1);
+        assert_eq!(
+            pair.server_conn_mut(server).stats().frame_tx.acks - before,
+            1
+        );
+        assert_eq!(state.timer_wait_ns, Some(max_delay.as_nanos() as u64));
+        assert_eq!(state.ack_delay_ns, max_delay.as_nanos() as u64);
+        let expired = observer.expired.lock().unwrap();
+        assert_eq!(expired.len(), 1);
+        assert!(!expired[0].immediate_required);
+        assert_eq!(expired[0].ack_eliciting_count, 1);
+    }
+    #[test]
+    fn ack_feedback_observer_eighth_packet_without_expiry() {
+        let _guard = subscribe();
+        let (mut pair, client, _, observer) = setup();
+        for _ in 0..8 {
+            pair.client_conn_mut(client).ping();
+            pair.drive_client();
+        }
+        pair.time += pair.latency;
+        pair.drive_server();
+        generated(&observer, 8);
+        assert!(observer.expired.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn ack_feedback_observer_explicit_request_without_expiry() {
+        let _guard = subscribe();
+        let (mut pair, client, _, observer) = setup();
+        pair.client_conn_mut(client).immediate_ack();
+        pair.client_conn_mut(client).ping();
+        pair.drive_client();
+        pair.time += pair.latency;
+        pair.drive_server();
+        let state = generated(&observer, 1);
+        assert_eq!(state.timer_wait_ns, None);
+        assert_eq!(state.ack_delay_ns, 0);
+        assert!(observer.expired.lock().unwrap().is_empty());
+    }
+}

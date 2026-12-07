@@ -131,6 +131,8 @@ use timer::{Timer, TimerTable};
 /// call to [`handle_event`](Self::handle_event) at that same instant; however
 /// events or timeouts with different instants must not be interleaved.
 pub struct Connection {
+    #[cfg(feature = "__ditto_packet_trace")]
+    pub(super) packet_observer: Option<Arc<dyn crate::packet_trace::Observer>>,
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     rng: StdRng,
@@ -243,6 +245,12 @@ pub struct Connection {
 const DISABLE_SRC_IP_CHECKS: bool = true;
 
 impl Connection {
+    /// Installs a metadata observer; transport policy and packet contents are unchanged.
+    #[cfg(feature = "__ditto_packet_trace")]
+    pub fn set_packet_observer(&mut self, observer: Arc<dyn crate::packet_trace::Observer>) {
+        self.packet_observer = Some(observer);
+    }
+
     pub(crate) fn new(
         endpoint_config: Arc<EndpointConfig>,
         config: Arc<TransportConfig>,
@@ -274,6 +282,8 @@ impl Connection {
         });
         let mut rng = StdRng::from_seed(rng_seed);
         let mut this = Self {
+            #[cfg(feature = "__ditto_packet_trace")]
+            packet_observer: None,
             endpoint_config,
             crypto,
             handshake_cid: loc_cid,
@@ -797,6 +807,14 @@ impl Connection {
                         &mut self.spaces[space_id],
                         buf,
                         &mut self.stats,
+                        #[cfg(feature = "__ditto_packet_trace")]
+                        self.packet_observer.as_deref().map(|observer| {
+                            crate::packet_trace::AckContext {
+                                observer,
+                                space: space_id as u8,
+                                packet_number: builder.exact_number,
+                            }
+                        }),
                     );
                 }
 
@@ -1223,6 +1241,13 @@ impl Connection {
                 }
                 Timer::MaxAckDelay => {
                     trace!("max ack delay reached");
+                    #[cfg(feature = "__ditto_packet_trace")]
+                    if let Some(observer) = &self.packet_observer {
+                        observer.ack_timer_expired(
+                            SpaceId::Data as u8,
+                            self.spaces[SpaceId::Data].pending_acks.ack_trace_state(now),
+                        );
+                    }
                     // This timer is only armed in the Data space
                     self.spaces[SpaceId::Data]
                         .pending_acks
@@ -1435,6 +1460,16 @@ impl Connection {
         }
     }
 
+    #[cfg(all(test, feature = "__ditto_packet_trace"))]
+    pub(crate) fn packet_trace_test_ack(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        ack: frame::Ack,
+    ) -> Result<(), TransportError> {
+        self.on_ack_received(now, space, ack)
+    }
+
     fn on_ack_received(
         &mut self,
         now: Instant,
@@ -1472,6 +1507,12 @@ impl Connection {
             }
         }
 
+        #[cfg(feature = "__ditto_packet_trace")]
+        if let Some(observer) = &self.packet_observer {
+            for range in ack.iter() {
+                observer.ack_range(space as u8, *range.start(), *range.end(), ack.largest);
+            }
+        }
         if newly_acked.is_empty() {
             return Ok(());
         }
@@ -1760,6 +1801,23 @@ impl Connection {
                     now,
                     self.orig_rem_cid,
                 );
+                #[cfg(feature = "__ditto_packet_trace")]
+                if let Some(observer) = &self.packet_observer {
+                    let flags = u8::from(largest_acked_packet >= packet + packet_threshold)
+                        | (u8::from(lost_send_time.is_some_and(|time| info.time_sent <= time))
+                            << 1)
+                        | (u8::from(due_to_ack) << 2);
+                    observer.lost(
+                        pn_space as u8,
+                        packet,
+                        info.size,
+                        flags,
+                        largest_acked_packet,
+                        instant_saturating_sub(now, info.time_sent)
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64,
+                    );
+                }
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
@@ -1768,7 +1826,17 @@ impl Connection {
                 self.path.mtud.on_non_probe_lost(packet, info.size);
             }
 
+            #[cfg(feature = "__ditto_packet_trace")]
+            let previous_mtu = self.path.mtud.current_mtu();
             if self.path.mtud.black_hole_detected(now) {
+                #[cfg(feature = "__ditto_packet_trace")]
+                if let Some(observer) = &self.packet_observer {
+                    observer.mtu_recovery(
+                        pn_space as u8,
+                        previous_mtu,
+                        self.path.mtud.current_mtu(),
+                    );
+                }
                 self.stats.path.black_holes_detected += 1;
                 self.path
                     .congestion
@@ -1783,12 +1851,25 @@ impl Connection {
 
             if lost_ack_eliciting {
                 self.stats.path.congestion_events += 1;
+                #[cfg(feature = "__ditto_packet_trace")]
+                let window_before = self.path.congestion.window();
                 self.path.congestion.on_congestion_event(
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
                     size_of_lost_packets,
                 );
+                #[cfg(feature = "__ditto_packet_trace")]
+                if let Some(observer) = &self.packet_observer {
+                    observer.congestion(
+                        pn_space as u8,
+                        largest_lost,
+                        lost_packets.len(),
+                        window_before,
+                        self.path.congestion.window(),
+                        in_persistent_congestion,
+                    );
+                }
             }
         }
 
@@ -3194,6 +3275,14 @@ impl Connection {
                 space,
                 buf,
                 &mut self.stats,
+                #[cfg(feature = "__ditto_packet_trace")]
+                self.packet_observer
+                    .as_deref()
+                    .map(|observer| crate::packet_trace::AckContext {
+                        observer,
+                        space: space_id as u8,
+                        packet_number: pn,
+                    }),
             );
         }
 
@@ -3419,8 +3508,27 @@ impl Connection {
         space: &mut PacketSpace,
         buf: &mut Vec<u8>,
         stats: &mut ConnectionStats,
+        #[cfg(feature = "__ditto_packet_trace")] context: Option<
+            crate::packet_trace::AckContext<'_>,
+        >,
     ) {
         debug_assert!(!space.pending_acks.ranges().is_empty());
+        #[cfg(feature = "__ditto_packet_trace")]
+        if let Some(context) = context {
+            context.observer.ack_generated(
+                context.space,
+                context.packet_number,
+                space.pending_acks.ack_trace_state(now),
+            );
+            for range in space.pending_acks.ranges().iter() {
+                context.observer.ack_generated_range(
+                    context.space,
+                    context.packet_number,
+                    range.start,
+                    range.end - 1,
+                );
+            }
+        }
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space.crypto.is_some(), "tried to send ACK in 0-RTT");

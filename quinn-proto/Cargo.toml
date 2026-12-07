@@ -40,6 +40,7 @@ qlog = ["dep:qlog"]
 # Don't rely on these whatsoever. They may disappear at any time.
 
 __rustls-post-quantum-test =  []
+__ditto_packet_trace = []
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }
