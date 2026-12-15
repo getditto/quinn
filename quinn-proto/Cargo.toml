@@ -82,3 +82,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
 features = ["rustls-aws-lc-rs", "rustls-ring", "platform-verifier", "log", "rustls-log"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+ditto-credit-trace = { path = "../ditto-credit-trace" }

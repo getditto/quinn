@@ -202,7 +202,28 @@ impl PacketBuilder {
             false => 0,
         };
 
+        #[cfg(target_os = "android")]
+        if super::streams::diagnostic_credit_trace_enabled() && space_id == SpaceId::Data && buffer.len() >= 8 && sent.retransmits.get().is_some_and(|r| !r.max_stream_data.is_empty()) {
+            let tag = u64::from_be_bytes(buffer[buffer.len()-8..].try_into().unwrap());
+            if tag & 31 == 0 {
+                ditto_credit_trace::record(format_args!("CREDITTRACE stage=packet seq={} conn={} pn={} tag={tag:016x} ns={}", super::streams::diagnostic_trace_seq(), conn.remote_address(), exact_number, super::streams::diagnostic_trace_ns()));
+            }
+        }
+        #[cfg(target_os = "android")]
+        let probe_tag = if space_id == SpaceId::Data && buffer.len() >= 8 {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&buffer[buffer.len() - 8..]);
+            let tag = u64::from_be_bytes(bytes);
+            (tag & 63 == 0).then_some(tag)
+        } else { None };
+        #[cfg(target_os = "android")]
+        if let Some(tag) = probe_tag {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            tracing::warn!("UDPTRACE stage=quic_gen tag={tag:016x} ns={ns} pn={exact_number} size={size}");
+        }
         let packet = SentPacket {
+            #[cfg(target_os = "android")]
+            probe_tag,
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
             time_sent: now,

@@ -142,6 +142,34 @@ pub struct PathStats {
     pub congestion_events: u64,
     /// The amount of packets lost on this path
     pub lost_packets: u64,
+    /// Diagnostic counts of blocked write attempts and completed blocked episodes.
+    pub diagnostic_stream_credit_blocks: u64,
+    pub diagnostic_connection_credit_blocks: u64,
+    pub diagnostic_send_window_blocks: u64,
+    pub diagnostic_block_episodes: u64,
+    pub diagnostic_completed_block_episodes: u64,
+    pub diagnostic_completed_block_ns: u64,
+    pub diagnostic_stream_only_episodes: u64,
+    pub diagnostic_stream_only_ns: u64,
+    pub diagnostic_mixed_episodes: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_credit_ready_episodes: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_credit_wait_ns: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_credit_ready_to_write_ns: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_ready_lt_1ms: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_ready_1_to_5ms: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_ready_5_to_20ms: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_ready_20_to_100ms: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_ready_ge_100ms: u64,
+    /// Local receive-credit-to-write diagnostic.
+    pub diagnostic_credit_ready_missing: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,
     /// The amount of packets sent on this path
