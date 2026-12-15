@@ -10,6 +10,40 @@ use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
 use crate::{TransportError, VarInt, frame};
 
+#[cfg(target_os = "android")]
+#[derive(Debug, Default)]
+pub(super) struct OrderedDiagnostic {
+    pub ready_since: Option<std::time::Instant>,
+    pub gap_since: Option<std::time::Instant>,
+    pub last_read: Option<std::time::Instant>,
+    pub ready_count: u64,
+    pub ready_ns: u64,
+    pub ready_max_ns: u64,
+    pub gap_count: u64,
+    pub gap_ns: u64,
+    pub gap_max_ns: u64,
+    pub read_bytes: u64,
+    pub read_calls: u64,
+    pub last_read_to_credit_ns: Option<u64>,
+}
+
+#[cfg(target_os = "android")]
+impl OrderedDiagnostic {
+    pub fn observe_availability(&mut self, ready: bool, gap: bool, now: std::time::Instant) {
+        if ready {
+            if let Some(start) = self.gap_since.take() {
+                let duration = now.duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64;
+                self.gap_count = self.gap_count.saturating_add(1);
+                self.gap_ns = self.gap_ns.saturating_add(duration);
+                self.gap_max_ns = self.gap_max_ns.max(duration);
+            }
+            if self.ready_since.is_none() { self.ready_since = Some(now); }
+        } else if gap && self.gap_since.is_none() {
+            self.gap_since = Some(now);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Recv {
     // NB: when adding or removing fields, remember to update `reinit`.
@@ -18,6 +52,14 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    #[cfg(target_os = "android")]
+    pub(super) diagnostic_readable_since: Option<std::time::Instant>,
+    #[cfg(target_os = "android")]
+    pub(super) diagnostic_credit_queued_at: Option<std::time::Instant>,
+    #[cfg(target_os = "android")]
+    pub(super) diagnostic_read_to_queue_us: Option<u64>,
+    #[cfg(target_os = "android")]
+    pub(super) diagnostic_ordered: OrderedDiagnostic,
 }
 
 impl Recv {
@@ -28,6 +70,14 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
+            #[cfg(target_os = "android")]
+            diagnostic_readable_since: None,
+            #[cfg(target_os = "android")]
+            diagnostic_credit_queued_at: None,
+            #[cfg(target_os = "android")]
+            diagnostic_read_to_queue_us: None,
+            #[cfg(target_os = "android")]
+            diagnostic_ordered: OrderedDiagnostic::default(),
         })
     }
 
@@ -38,6 +88,13 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
+        #[cfg(target_os = "android")]
+        {
+            self.diagnostic_readable_since = None;
+            self.diagnostic_credit_queued_at = None;
+            self.diagnostic_read_to_queue_us = None;
+            self.diagnostic_ordered = OrderedDiagnostic::default();
+        }
     }
 
     /// Process a STREAM frame
@@ -296,6 +353,21 @@ impl<'a> Chunks<'a> {
         };
 
         if let Some(chunk) = rs.assembler.read(max_length, self.ordered) {
+            #[cfg(target_os = "android")]
+            if self.ordered && super::diagnostic_credit_trace_enabled() {
+                let now = std::time::Instant::now();
+                let d = &mut rs.diagnostic_ordered;
+                if let Some(start) = d.ready_since.take() {
+                    let duration = now.duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64;
+                    d.ready_count = d.ready_count.saturating_add(1);
+                    d.ready_ns = d.ready_ns.saturating_add(duration);
+                    d.ready_max_ns = d.ready_max_ns.max(duration);
+                }
+                d.read_calls = d.read_calls.saturating_add(1);
+                d.read_bytes = d.read_bytes.saturating_add(chunk.bytes.len() as u64);
+                d.last_read = Some(now);
+                d.observe_availability(rs.assembler.diagnostic_ordered_ready(), rs.assembler.diagnostic_ordered_gap(), now);
+            }
             self.read += chunk.bytes.len() as u64;
             return Ok(Some(chunk));
         }
@@ -362,7 +434,16 @@ impl<'a> Chunks<'a> {
         if let ChunksState::Readable(mut rs) = state {
             let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
             should_transmit |= max_stream_data.0;
+            #[cfg(target_os = "android")]
+            let readable_since = rs.diagnostic_readable_since.take();
             if max_stream_data.0 {
+                #[cfg(target_os = "android")]
+                if super::diagnostic_credit_trace_enabled() && rs.diagnostic_credit_queued_at.is_none() {
+                    let now = std::time::Instant::now();
+                    rs.diagnostic_credit_queued_at = Some(now);
+                    rs.diagnostic_ordered.last_read_to_credit_ns = rs.diagnostic_ordered.last_read.map(|t| now.duration_since(t).as_nanos().min(u128::from(u64::MAX)) as u64);
+                    rs.diagnostic_read_to_queue_us = readable_since.map(|t| now.duration_since(t).as_micros().min(u128::from(u64::MAX)) as u64);
+                }
                 self.pending.max_stream_data.insert(self.id);
             }
             // Return the stream to storage for future use

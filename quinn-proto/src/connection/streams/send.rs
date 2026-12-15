@@ -13,6 +13,12 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
+    pub(super) diagnostic_blocked_since: Option<std::time::Instant>,
+    pub(super) diagnostic_blocked_mask: u8,
+    #[cfg(target_os = "android")]
+    pub(super) diagnostic_episode_id: u64,
+    pub(super) diagnostic_credit_ready_since: Option<std::time::Instant>,
+    pub(super) diagnostic_wait_for_credit_ns: u64,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
 }
@@ -26,6 +32,12 @@ impl Send {
             priority: 0,
             fin_pending: false,
             connection_blocked: false,
+            diagnostic_blocked_since: None,
+            diagnostic_blocked_mask: 0,
+            #[cfg(target_os = "android")]
+            diagnostic_episode_id: 0,
+            diagnostic_credit_ready_since: None,
+            diagnostic_wait_for_credit_ns: 0,
             stop_reason: None,
         })
     }

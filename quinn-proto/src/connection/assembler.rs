@@ -208,6 +208,22 @@ impl Assembler {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn diagnostic_ordered_ready(&self) -> bool {
+        let pos = self.bytes_read;
+        match self.data.peek() {
+            None => false,
+            Some(first) if first.offset > pos => false,
+            Some(first) if first.offset.saturating_add(first.bytes.len() as u64) > pos => true,
+            Some(_) => self.data.iter().any(|b| b.offset <= pos && b.offset.saturating_add(b.bytes.len() as u64) > pos),
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn diagnostic_ordered_gap(&self) -> bool {
+        !self.diagnostic_ordered_ready() && self.data.iter().any(|b| b.offset > self.bytes_read)
+    }
+
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -339,6 +355,24 @@ pub struct IllegalOrderedRead;
 mod test {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn diagnostic_ordered_availability_and_gap() {
+        let mut a = Assembler::new();
+        assert!(!a.diagnostic_ordered_ready());
+        assert!(!a.diagnostic_ordered_gap());
+        a.insert(3, Bytes::from_static(b"def"), 3);
+        assert!(!a.diagnostic_ordered_ready());
+        assert!(a.diagnostic_ordered_gap());
+        a.insert(0, Bytes::from_static(b"abc"), 3);
+        assert!(a.diagnostic_ordered_ready());
+        assert!(!a.diagnostic_ordered_gap());
+        assert!(a.read(3, true).is_some());
+        assert!(a.diagnostic_ordered_ready());
+        assert!(a.read(3, true).is_some());
+        assert!(!a.diagnostic_ordered_ready());
+        assert!(!a.diagnostic_ordered_gap());
+    }
 
     #[test]
     fn assemble_ordered() {

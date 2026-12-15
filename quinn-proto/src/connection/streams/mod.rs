@@ -14,6 +14,29 @@ use crate::{
     frame,
 };
 
+#[cfg(target_os = "android")]
+pub(super) fn diagnostic_credit_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DITTO_DIAGNOSTIC_CREDIT_TRACE").as_deref() == Ok("1"))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn diagnostic_trace_seq() -> u64 {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn diagnostic_episode_id() -> u64 {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn diagnostic_trace_ns() -> u128 {
+    ditto_credit_trace::now_ns()
+}
+
 mod recv;
 use recv::Recv;
 pub use recv::{Chunks, ReadError, ReadableError};
@@ -252,6 +275,24 @@ impl<'a> SendStream<'a> {
             .ok_or(WriteError::ClosedStream)?;
 
         if limit == 0 {
+            let mut mask = 0u8;
+            if stream.max_data <= stream.pending.offset() {
+                self.state.diagnostic_stream_credit_blocks += 1;
+                mask |= 1;
+            }
+            if self.state.max_data <= self.state.data_sent {
+                self.state.diagnostic_connection_credit_blocks += 1;
+                mask |= 2;
+            }
+            if self.state.send_window <= self.state.unacked_data {
+                self.state.diagnostic_send_window_blocks += 1;
+                mask |= 4;
+            }
+            if stream.diagnostic_blocked_since.is_none() {
+                stream.diagnostic_blocked_since = Some(std::time::Instant::now());
+                self.state.diagnostic_block_episodes += 1;
+            }
+            stream.diagnostic_blocked_mask |= mask;
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
@@ -264,7 +305,59 @@ impl<'a> SendStream<'a> {
         }
 
         let was_pending = stream.is_pending();
-        let written = stream.write(source, limit)?;
+        let written = match stream.write(source, limit) {
+            Ok(written) => written,
+            Err(WriteError::Blocked) => {
+                self.state.diagnostic_stream_credit_blocks += 1;
+                if stream.diagnostic_blocked_since.is_none() {
+                    stream.diagnostic_blocked_since = Some(std::time::Instant::now());
+                    self.state.diagnostic_block_episodes += 1;
+                }
+                stream.diagnostic_blocked_mask |= 1;
+                #[cfg(target_os = "android")]
+                if diagnostic_credit_trace_enabled() && stream.diagnostic_episode_id == 0 {
+                    stream.diagnostic_episode_id = diagnostic_episode_id();
+                    ditto_credit_trace::record(format_args!("CREDITTRACE stage=blocked seq={} eid={} id={} ns={}", diagnostic_trace_seq(), stream.diagnostic_episode_id, u64::from(self.id), diagnostic_trace_ns()));
+                }
+                return Err(WriteError::Blocked);
+            }
+            Err(error) => return Err(error),
+        };
+        if written.bytes > 0 {
+            if let Some(start) = stream.diagnostic_blocked_since.take() {
+                let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                self.state.diagnostic_completed_block_episodes += 1;
+                self.state.diagnostic_completed_block_ns = self.state.diagnostic_completed_block_ns.saturating_add(ns);
+                if stream.diagnostic_blocked_mask == 1 {
+                    self.state.diagnostic_stream_only_episodes += 1;
+                    self.state.diagnostic_stream_only_ns = self.state.diagnostic_stream_only_ns.saturating_add(ns);
+                    if let Some(ready) = stream.diagnostic_credit_ready_since.take() {
+                        let after_ns = ready.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        self.state.diagnostic_credit_ready_episodes += 1;
+                        self.state.diagnostic_credit_wait_ns = self.state.diagnostic_credit_wait_ns.saturating_add(stream.diagnostic_wait_for_credit_ns);
+                        self.state.diagnostic_credit_ready_to_write_ns = self.state.diagnostic_credit_ready_to_write_ns.saturating_add(after_ns);
+                        let bucket = if after_ns < 1_000_000 { &mut self.state.diagnostic_ready_lt_1ms }
+                            else if after_ns < 5_000_000 { &mut self.state.diagnostic_ready_1_to_5ms }
+                            else if after_ns < 20_000_000 { &mut self.state.diagnostic_ready_5_to_20ms }
+                            else if after_ns < 100_000_000 { &mut self.state.diagnostic_ready_20_to_100ms }
+                            else { &mut self.state.diagnostic_ready_ge_100ms };
+                        *bucket += 1;
+                    } else {
+                        self.state.diagnostic_credit_ready_missing += 1;
+                    }
+                } else if stream.diagnostic_blocked_mask.count_ones() > 1 {
+                    self.state.diagnostic_mixed_episodes += 1;
+                }
+                #[cfg(target_os = "android")]
+                if stream.diagnostic_episode_id != 0 {
+                    ditto_credit_trace::record(format_args!("CREDITTRACE stage=written seq={} eid={} id={} ns={} bytes={}", diagnostic_trace_seq(), stream.diagnostic_episode_id, u64::from(self.id), diagnostic_trace_ns(), written.bytes));
+                    stream.diagnostic_episode_id = 0;
+                }
+                stream.diagnostic_credit_ready_since = None;
+                stream.diagnostic_wait_for_credit_ns = 0;
+                stream.diagnostic_blocked_mask = 0;
+            }
+        }
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);

@@ -1101,6 +1101,8 @@ impl Connection {
                 first_decode,
                 remaining,
             }) => {
+                #[cfg(target_os = "android")]
+                if remaining.is_none() { ditto_credit_trace::packet_boundary("quic_conn_enter", first_decode.data()); }
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -1271,6 +1273,24 @@ impl Connection {
         stats.path.rtt = self.path.rtt.get();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.path.diagnostic_stream_credit_blocks = self.streams.diagnostic_stream_credit_blocks;
+        stats.path.diagnostic_connection_credit_blocks = self.streams.diagnostic_connection_credit_blocks;
+        stats.path.diagnostic_send_window_blocks = self.streams.diagnostic_send_window_blocks;
+        stats.path.diagnostic_block_episodes = self.streams.diagnostic_block_episodes;
+        stats.path.diagnostic_completed_block_episodes = self.streams.diagnostic_completed_block_episodes;
+        stats.path.diagnostic_completed_block_ns = self.streams.diagnostic_completed_block_ns;
+        stats.path.diagnostic_stream_only_episodes = self.streams.diagnostic_stream_only_episodes;
+        stats.path.diagnostic_stream_only_ns = self.streams.diagnostic_stream_only_ns;
+        stats.path.diagnostic_mixed_episodes = self.streams.diagnostic_mixed_episodes;
+        stats.path.diagnostic_credit_ready_episodes = self.streams.diagnostic_credit_ready_episodes;
+        stats.path.diagnostic_credit_wait_ns = self.streams.diagnostic_credit_wait_ns;
+        stats.path.diagnostic_credit_ready_to_write_ns = self.streams.diagnostic_credit_ready_to_write_ns;
+        stats.path.diagnostic_ready_lt_1ms = self.streams.diagnostic_ready_lt_1ms;
+        stats.path.diagnostic_ready_1_to_5ms = self.streams.diagnostic_ready_1_to_5ms;
+        stats.path.diagnostic_ready_5_to_20ms = self.streams.diagnostic_ready_5_to_20ms;
+        stats.path.diagnostic_ready_20_to_100ms = self.streams.diagnostic_ready_20_to_100ms;
+        stats.path.diagnostic_ready_ge_100ms = self.streams.diagnostic_ready_ge_100ms;
+        stats.path.diagnostic_credit_ready_missing = self.streams.diagnostic_credit_ready_missing;
 
         stats
     }
@@ -1587,6 +1607,11 @@ impl Connection {
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+        #[cfg(target_os = "android")]
+        if let Some(tag) = info.probe_tag {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            tracing::warn!("UDPTRACE stage=quic_ack tag={tag:016x} ns={ns}");
+        }
         self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
@@ -1750,6 +1775,15 @@ impl Connection {
 
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
+                #[cfg(target_os = "android")]
+                if let Some(tag) = info.probe_tag {
+                    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                    let time_hit = info.time_sent <= lost_send_time;
+                    let packet_hit = largest_acked_packet >= packet + packet_threshold;
+                    let age_us = now.saturating_duration_since(info.time_sent).as_micros();
+                    let threshold_us = loss_delay.as_micros();
+                    tracing::warn!("UDPTRACE stage=quic_loss tag={tag:016x} ns={ns} pn={packet} time_hit={time_hit} packet_hit={packet_hit} age_us={age_us} threshold_us={threshold_us}");
+                }
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
@@ -2277,6 +2311,14 @@ impl Connection {
         let was_closed = self.state.is_closed();
         let was_drained = self.state.is_drained();
 
+        #[cfg(target_os = "android")]
+        let diagnostic_tag = if streams::diagnostic_credit_trace_enabled() {
+            packet.as_ref().and_then(|p| {
+                let tail = p.payload.get(p.payload.len().checked_sub(8)?..)?;
+                let tag = u64::from_be_bytes(tail.try_into().ok()?);
+                (tag & 31 == 0).then_some(tag)
+            })
+        } else { None };
         let decrypted = match packet {
             None => Err(None),
             Some(mut packet) => self
@@ -2309,6 +2351,10 @@ impl Connection {
                 }
             }
             Ok((packet, number)) => {
+                #[cfg(target_os = "android")]
+                if let (Some(tag), Some(pn)) = (diagnostic_tag, number) {
+                    ditto_credit_trace::record(format_args!("CREDITTRACE stage=authenticated seq={} conn={} pn={} tag={tag:016x} ns={}", streams::diagnostic_trace_seq(), remote, pn, streams::diagnostic_trace_ns()));
+                }
                 let span = match number {
                     Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
                     None => trace_span!("recv", space = ?packet.header.space()),
@@ -2825,7 +2871,11 @@ impl Connection {
                     self.streams.received_max_data(bytes);
                 }
                 Frame::MaxStreamData { id, offset } => {
-                    self.streams.received_max_stream_data(id, offset)?;
+                    #[cfg(target_os = "android")]
+                    if streams::diagnostic_credit_trace_enabled() {
+                        ditto_credit_trace::record(format_args!("CREDITTRACE stage=received seq={} conn={} id={} offset={} pn={} ns={}", streams::diagnostic_trace_seq(), remote, u64::from(id), offset, number, streams::diagnostic_trace_ns()));
+                    }
+                    self.streams.received_max_stream_data(id, offset, number, remote)?;
                 }
                 Frame::MaxStreams { dir, count } => {
                     self.streams.received_max_streams(dir, count)?;
@@ -3301,6 +3351,8 @@ impl Connection {
                 &mut sent.retransmits,
                 &mut self.stats.frame_tx,
                 max_size,
+                pn,
+                self.path.remote,
             );
         }
 
@@ -4108,3 +4160,6 @@ mod tests {
         }
     }
 }
+
+/// Receive history size exposed for local diagnostic builds.
+pub fn diagnostic_receive_history_size() -> u64 { spaces::WINDOW_SIZE }

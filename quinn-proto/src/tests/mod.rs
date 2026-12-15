@@ -1292,6 +1292,7 @@ fn migration() {
 }
 
 fn test_flow_control(config: TransportConfig, window_size: usize) {
+    let expect_stream_limit = config.stream_receive_window.into_inner() == window_size as u64;
     let _guard = subscribe();
     let mut pair = Pair::new(
         Default::default(),
@@ -1311,6 +1312,15 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
         pair.client_send(client_ch, s).write(&msg[window_size..]),
         Err(WriteError::Blocked)
     );
+    let blocked = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(blocked.diagnostic_block_episodes, 1);
+    if expect_stream_limit {
+        assert_eq!(blocked.diagnostic_stream_credit_blocks, 1);
+        assert_eq!(blocked.diagnostic_connection_credit_blocks, 0);
+    } else {
+        assert_eq!(blocked.diagnostic_connection_credit_blocks, 1);
+        assert_eq!(blocked.diagnostic_stream_credit_blocks, 0);
+    }
     pair.drive();
     info!("resetting");
     pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
@@ -1360,6 +1370,15 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     pair.drive();
     info!("writing");
     assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(window_size));
+    let resumed = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(resumed.diagnostic_completed_block_episodes, 1);
+    assert_eq!(resumed.diagnostic_stream_only_episodes, u64::from(expect_stream_limit));
+    assert_eq!(resumed.diagnostic_credit_ready_episodes, u64::from(expect_stream_limit));
+    assert_eq!(resumed.diagnostic_credit_ready_missing, 0);
+    let histogram_count = resumed.diagnostic_ready_lt_1ms + resumed.diagnostic_ready_1_to_5ms
+        + resumed.diagnostic_ready_5_to_20ms + resumed.diagnostic_ready_20_to_100ms
+        + resumed.diagnostic_ready_ge_100ms;
+    assert_eq!(histogram_count, resumed.diagnostic_credit_ready_episodes);
     assert_eq!(
         pair.client_send(client_ch, s).write(&msg[window_size..]),
         Err(WriteError::Blocked)
@@ -1410,6 +1429,24 @@ fn conn_flow_control() {
         },
         2000,
     );
+}
+
+#[test]
+fn diagnostic_send_window_block_is_distinct() {
+    let mut pair = Pair::default();
+    let mut config = client_config();
+    let mut transport = TransportConfig::default();
+    transport.send_window(2000);
+    config.transport_config(Arc::new(transport));
+    let (client_ch, _server_ch) = pair.connect_with(config);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0xAB; 2010];
+    assert_eq!(pair.client_send(client_ch, stream).write(&data), Ok(2000));
+    assert_eq!(pair.client_send(client_ch, stream).write(&data[2000..]), Err(WriteError::Blocked));
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(stats.diagnostic_send_window_blocks, 1);
+    assert_eq!(stats.diagnostic_stream_credit_blocks, 0);
+    assert_eq!(stats.diagnostic_connection_credit_blocks, 0);
 }
 
 #[test]

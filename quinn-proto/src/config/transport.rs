@@ -111,6 +111,11 @@ impl TransportConfig {
     /// stream doesn't monopolize receive buffers, which may otherwise occur if the application
     /// chooses not to read from a large stream for a time while still requiring data on other
     /// streams.
+    /// Current configured receive window, exposed for local diagnostic verification.
+    pub fn diagnostic_stream_receive_window(&self) -> u64 {
+        self.stream_receive_window.into_inner()
+    }
+
     pub fn stream_receive_window(&mut self, value: VarInt) -> &mut Self {
         self.stream_receive_window = value;
         self
@@ -155,6 +160,9 @@ impl TransportConfig {
 
     /// Maximum reordering in packet number space before FACK style loss detection considers a
     /// packet lost. Should not be less than 3, per RFC5681.
+    /// Packet loss threshold exposed for local diagnostic builds.
+    pub fn diagnostic_packet_threshold(&self) -> u32 { self.packet_threshold }
+
     pub fn packet_threshold(&mut self, value: u32) -> &mut Self {
         self.packet_threshold = value;
         self
@@ -357,13 +365,19 @@ impl Default for TransportConfig {
         // Window size needed to avoid pipeline
         // stalls
         const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
+        // Local experiment: accept only the two controlled receiver windows.
+        let stream_rwnd = std::env::var("DITTO_DIAGNOSTIC_STREAM_WINDOW_BYTES")
+            .ok().and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v == STREAM_RWND || *v == 2_500_000)
+            .unwrap_or(STREAM_RWND);
+        tracing::warn!("UDPTRACE stage=stream_window bytes={stream_rwnd}");
 
         Self {
             max_concurrent_bidi_streams: 100u32.into(),
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
-            stream_receive_window: STREAM_RWND.into(),
+            stream_receive_window: stream_rwnd.into(),
             receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,

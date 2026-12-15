@@ -108,6 +108,25 @@ pub struct StreamsState {
     ///
     /// Streams are only added to this list when a write fails.
     pub(super) connection_blocked: Vec<StreamId>,
+    pub(crate) diagnostic_stream_credit_blocks: u64,
+    pub(crate) diagnostic_connection_credit_blocks: u64,
+    pub(crate) diagnostic_send_window_blocks: u64,
+    pub(crate) diagnostic_block_episodes: u64,
+    pub(crate) diagnostic_completed_block_episodes: u64,
+    pub(crate) diagnostic_completed_block_ns: u64,
+    pub(crate) diagnostic_stream_only_episodes: u64,
+    pub(crate) diagnostic_stream_only_ns: u64,
+    pub(crate) diagnostic_mixed_episodes: u64,
+    pub(crate) diagnostic_credit_ready_episodes: u64,
+    pub(crate) diagnostic_credit_wait_ns: u64,
+    pub(crate) diagnostic_credit_ready_to_write_ns: u64,
+    pub(crate) diagnostic_ready_lt_1ms: u64,
+    pub(crate) diagnostic_ready_1_to_5ms: u64,
+    pub(crate) diagnostic_ready_5_to_20ms: u64,
+    pub(crate) diagnostic_ready_20_to_100ms: u64,
+    pub(crate) diagnostic_ready_ge_100ms: u64,
+    pub(crate) diagnostic_credit_ready_missing: u64,
+
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -168,6 +187,25 @@ impl StreamsState {
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
+            diagnostic_stream_credit_blocks: 0,
+            diagnostic_connection_credit_blocks: 0,
+            diagnostic_send_window_blocks: 0,
+            diagnostic_block_episodes: 0,
+            diagnostic_completed_block_episodes: 0,
+            diagnostic_completed_block_ns: 0,
+            diagnostic_stream_only_episodes: 0,
+            diagnostic_stream_only_ns: 0,
+            diagnostic_mixed_episodes: 0,
+            diagnostic_credit_ready_episodes: 0,
+            diagnostic_credit_wait_ns: 0,
+            diagnostic_credit_ready_to_write_ns: 0,
+            diagnostic_ready_lt_1ms: 0,
+            diagnostic_ready_1_to_5ms: 0,
+            diagnostic_ready_5_to_20ms: 0,
+            diagnostic_ready_20_to_100ms: 0,
+            diagnostic_ready_ge_100ms: 0,
+            diagnostic_credit_ready_missing: 0,
+
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -283,6 +321,15 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            #[cfg(target_os = "android")]
+            if super::diagnostic_credit_trace_enabled() {
+                let now = std::time::Instant::now();
+                rs.diagnostic_ordered.observe_availability(rs.assembler.diagnostic_ordered_ready(), rs.assembler.diagnostic_ordered_gap(), now);
+            }
+            #[cfg(target_os = "android")]
+            if super::diagnostic_credit_trace_enabled() && rs.diagnostic_readable_since.is_none() {
+                rs.diagnostic_readable_since = Some(std::time::Instant::now());
+            }
             self.on_stream_frame(true, id);
             return Ok(ShouldTransmit(false));
         }
@@ -418,7 +465,11 @@ impl StreamsState {
         retransmits: &mut ThinRetransmits,
         stats: &mut FrameStats,
         max_size: usize,
+        diagnostic_packet_number: u64,
+        diagnostic_remote: std::net::SocketAddr,
     ) {
+        #[cfg(not(target_os = "android"))]
+        let _ = (diagnostic_packet_number, diagnostic_remote);
         // RESET_STREAM
         while buf.len() + frame::ResetStream::SIZE_BOUND < max_size {
             let (id, error_code) = match pending.reset_stream.pop() {
@@ -507,6 +558,16 @@ impl StreamsState {
             retransmits.get_or_create().max_stream_data.insert(id);
 
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            #[cfg(target_os = "android")]
+            if super::diagnostic_credit_trace_enabled() {
+                let queued_us = rs.diagnostic_credit_queued_at.take().map(|t| t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                let read_us = rs.diagnostic_read_to_queue_us.take();
+                let d = &mut rs.diagnostic_ordered;
+                ditto_credit_trace::record(format_args!("CREDITTRACE stage=consume_stats conn={} id={} offset={} pn={} rd={} b={} rc={} rn={} rm={} gc={} gn={} gm={} gp={} rq={}", diagnostic_remote, u64::from(id), max, diagnostic_packet_number, d.read_calls, d.read_bytes, d.ready_count, d.ready_ns, d.ready_max_ns, d.gap_count, d.gap_ns, d.gap_max_ns, u8::from(d.gap_since.is_some()), d.last_read_to_credit_ns.map_or(-1, |v| v.min(i64::MAX as u64) as i64)));
+                d.ready_count = 0; d.ready_ns = 0; d.ready_max_ns = 0;
+                d.gap_count = 0; d.gap_ns = 0; d.gap_max_ns = 0; d.read_bytes = 0; d.read_calls = 0; d.last_read_to_credit_ns = None;
+                ditto_credit_trace::record(format_args!("CREDITTRACE stage=encoded seq={} conn={} id={} offset={} pn={} ns={} queued_us={} read_us={}", super::diagnostic_trace_seq(), diagnostic_remote, u64::from(id), max, diagnostic_packet_number, super::diagnostic_trace_ns(), queued_us.map_or(-1, |v| v as i64), read_us.map_or(-1, |v| v as i64)));
+            }
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -732,7 +793,11 @@ impl StreamsState {
         &mut self,
         id: StreamId,
         offset: u64,
+        diagnostic_packet_number: u64,
+        diagnostic_remote: std::net::SocketAddr,
     ) -> Result<(), TransportError> {
+        #[cfg(not(target_os = "android"))]
+        let _ = (diagnostic_packet_number, diagnostic_remote);
         if id.initiator() != self.side && id.dir() == Dir::Uni {
             debug!("got MAX_STREAM_DATA on recv-only {}", id);
             return Err(TransportError::STREAM_STATE_ERROR(
@@ -748,6 +813,22 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             if ss.increase_max_data(offset) {
+                // Timestamp only a credit update that unblocks a pending diagnostic episode.
+                if let Some(start) = ss.diagnostic_blocked_since {
+                    if ss.diagnostic_blocked_mask & 1 != 0 && ss.diagnostic_credit_ready_since.is_none() {
+                        let now = std::time::Instant::now();
+                        ss.diagnostic_credit_ready_since = Some(now);
+                        ss.diagnostic_wait_for_credit_ns = now.duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64;
+                        #[cfg(target_os = "android")]
+                        if super::diagnostic_credit_trace_enabled() && ss.diagnostic_episode_id != 0 {
+                            ditto_credit_trace::record(format_args!("CREDITTRACE stage=ready seq={} conn={} eid={} id={} offset={} pn={} ns={} wait_ns={} limit={}", super::diagnostic_trace_seq(), diagnostic_remote, ss.diagnostic_episode_id, u64::from(id), offset, diagnostic_packet_number, super::diagnostic_trace_ns(), ss.diagnostic_wait_for_credit_ns, write_limit));
+                        }
+                    }
+                    if write_limit == 0 {
+                        if self.max_data <= self.data_sent { ss.diagnostic_blocked_mask |= 2; }
+                        if self.send_window <= self.unacked_data { ss.diagnostic_blocked_mask |= 4; }
+                    }
+                }
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {

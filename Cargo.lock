@@ -933,6 +933,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ditto-credit-trace"
+version = "0.1.0"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2036,6 +2040,7 @@ dependencies = [
  "assert_matches",
  "aws-lc-rs",
  "bytes",
+ "ditto-credit-trace",
  "fastbloom",
  "getrandom 0.3.4",
  "hex-literal",
