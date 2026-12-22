@@ -18,6 +18,7 @@ pub(super) struct Pacer {
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
+    rate: Option<u64>,
 }
 
 impl Pacer {
@@ -30,12 +31,64 @@ impl Pacer {
             last_mtu: mtu,
             tokens: capacity,
             prev: now,
+            rate: None,
         }
     }
 
     /// Record that a packet has been transmitted.
     pub(super) fn on_transmit(&mut self, packet_length: u16) {
         self.tokens = self.tokens.saturating_sub(packet_length.into())
+    }
+
+    /// Use the controller's byte rate when available, otherwise preserve the legacy pacer.
+    pub(super) fn delay_with_rate(
+        &mut self,
+        rate: Option<u64>,
+        rtt: Duration,
+        bytes: u64,
+        mtu: u16,
+        window: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        let Some(rate) = rate.filter(|r| *r > 0) else {
+            if self.rate.take().is_some() {
+                self.prev = now;
+                self.last_window = 0;
+            }
+            return self.delay(rtt, bytes, mtu, window, now);
+        };
+
+        if let Some(previous_rate) = self.rate {
+            if let Some(elapsed) = now.checked_duration_since(self.prev) {
+                let added = elapsed.as_nanos().saturating_mul(previous_rate as u128)
+                    / 1_000_000_000;
+                if added > 0 {
+                    self.tokens = self.tokens.saturating_add(added.min(u64::MAX as u128) as u64)
+                        .min(self.capacity);
+                    self.prev = now;
+                }
+            }
+        } else {
+            self.prev = now;
+            warn!("BBR_EXPERIMENT_RATE_PACING_ACTIVE");
+        }
+        if self.rate != Some(rate) {
+            self.prev = self.prev.max(now);
+        }
+        self.rate = Some(rate);
+        let target = ((rate as u128).saturating_mul(BURST_INTERVAL_NANOS) / 1_000_000_000)
+            .min(u64::MAX as u128) as u64;
+        self.capacity = target.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
+            .max(bytes);
+        self.tokens = self.tokens.min(self.capacity);
+        if self.tokens >= bytes {
+            return None;
+        }
+        let deficit = self.capacity - self.tokens;
+        let nanos = (deficit as u128 * 1_000_000_000).div_ceil(rate as u128);
+        // Re-evaluate at least hourly rather than overflowing Instant or Duration.
+        let delay = Duration::from_nanos(nanos.min(3_600_000_000_000) as u64);
+        now.checked_add(delay)
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -153,6 +206,38 @@ const MAX_BURST_SIZE: u64 = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_rate_paces_and_falls_back() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut p = Pacer::new(rtt, 100_000, 1000, now);
+        assert!(p.delay_with_rate(Some(1_000_000), rtt, 1000, 1000, 100_000, now).is_none());
+        for _ in 0..10 { p.on_transmit(1000); }
+        let deadline = p.delay_with_rate(Some(1_000_000), rtt, 1000, 1000, 100_000, now).unwrap();
+        assert_eq!(deadline.duration_since(now), Duration::from_millis(10));
+        assert!(p.delay_with_rate(Some(1_000_000), rtt, 1000, 1000, 100_000, now + Duration::from_millis(1)).is_none());
+        p.on_transmit(1000);
+        let faster = now + Duration::from_millis(2);
+        p.delay_with_rate(Some(2_000_000), rtt, 1000, 1000, 100_000, faster);
+        assert_eq!(p.rate, Some(2_000_000));
+        p.delay_with_rate(Some(0), rtt, 1000, 1000, 100_000, faster);
+        assert_eq!(p.rate, None);
+        assert_eq!(p.capacity, optimal_capacity(rtt, 100_000, 1000));
+    }
+
+    #[test]
+    fn rate_pacer_handles_low_rate_time_reversal_and_large_values() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(10);
+        let mut p = Pacer::new(rtt, 20_000, 1200, now);
+        p.delay_with_rate(Some(1), rtt, 1200, 1200, 20_000, now);
+        p.tokens = 0;
+        let deadline = p.delay_with_rate(Some(1), rtt, 1200, 1200, 20_000, now).unwrap();
+        assert_eq!(deadline.duration_since(now), Duration::from_secs(3600));
+        assert!(p.delay_with_rate(Some(u64::MAX), rtt, 1200, 1200, 20_000, now - Duration::from_millis(1)).is_some());
+        assert!(p.capacity <= MAX_BURST_SIZE * 1200);
+    }
 
     #[test]
     fn does_not_panic_on_bad_instant() {
